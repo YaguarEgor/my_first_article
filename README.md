@@ -3,6 +3,7 @@
 Материалы к заданию:
 
 - [Статья](article/main.pdf) · [исходник](article/main.tex).
+- [Финальная презентация RVQ4DiT](slides/final.pdf) · [исходник](slides/final.tex).
 - [Исходный однослайдный доклад о временных окнах](slides/one_slide.pdf) · [исходник](slides/one_slide.tex).
 - [Промежуточная презентация на 3 минуты](slides/intermediate.pdf) · [исходник](slides/intermediate.tex).
 
@@ -14,5 +15,6 @@
 
 ```sh
 (cd article && tectonic main.tex)
+(cd slides && tectonic final.tex)
 (cd slides && tectonic one_slide.tex && tectonic intermediate.tex)
 ```
