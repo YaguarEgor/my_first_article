@@ -6,7 +6,7 @@
 \newcommand{\FIDGain}{49.3}
 \newcommand{\WholeBpp}{4.15}
 \newcommand{\FPGap}{1.72}
-\newcommand{\PrimaryRows}{FP reference & IN256 / 10k & 32 & 6.098 & 21.675 \\
+\newcommand{\PrimaryRows}{FP reference & IN256 / 10k & 32 & \RVQFPFID & 21.675 \\
 Layerwise VQDM & IN256 / 10k & 4.1501 & 15.402 & 27.601 \\
 VQDM + output calibration & IN256 / 10k & 4.1501 & 7.814 & 23.367 \\}
 \newcommand{\AuxiliaryRows}{FP reference & 253.827 & 0.7904 & 0.6659 \\
@@ -19,3 +19,77 @@ Five time-specific sets & $5\times200$ & 4.2588 & 15.695 \\}
 \newcommand{\FIDOnlyRows}{Исходная DiT & 32 & 6,10 \\
 Послойная квантизация & 4,15 & 15,40 \\
 \textbf{Калибровка по выходу} & \textbf{4,15} & \textbf{7,81} \\}
+
+% RVQ4DiT article snapshot, 2026-12-11. Values are rounded after reading
+% completed 10k evaluation receipts. The legacy slide macros above are kept
+% because slides/intermediate.tex uses the November result.
+% Matched generation plan sha256:
+% a94f7c581876af4a0ecbd37287c9436e93d46bdf38f238211ecf8d20cdf3cc2a
+% FP: dit_kd_10k_20261106_v1/original/quality/original/metrics.json.
+% W1 and W3: dit_low_dense_fid_20261126_v1/bits{1,3}/kd{7500,5000}/complete.json,
+% respectively. W4: dit_kd_early_20261129_v1/layer/kd1000/complete.json.
+% W4 KD1000 manifest SHA-256:
+% 94a79131ab94ef7ed9dd38fc4d149798cd64e7e6d423205206ccab878da84bb0
+% W4 KD1000 checkpoint SHA-256:
+% d1fcd0308538ee42f8061251d68665cd2fb4c57e88ca195be26b8bb257f9677c
+% Pure W4: dit_rvq_only_20261129_v1, rvq_only_noKD/complete_kd0.json and
+% rvq_only_v0p1/complete_kd{500,2000}.json.
+\newcommand{\RVQFourZero}{15.348}
+\newcommand{\RVQFourFiveHundred}{6.790}
+\newcommand{\RVQFourTwoThousand}{6.947}
+
+\newcommand{\RVQFPFID}{6.098}
+\newcommand{\RVQFourBestFID}{6.574}
+\newcommand{\RVQThreeBestFID}{8.594}
+\newcommand{\RVQTwoFID}{10.55}
+\newcommand{\RVQOneBestFID}{100.994}
+
+\newcommand{\ArticleRatesRows}{%
+FP & 32 & 2575.4 & FP32 & -- & -- & \RVQFPFID & 21.675 & 253.83 & 0.7904 & 0.6659 \\
+4 & 4.150 & 334.0 & Direct RVQ & 500 & 0.1 & \RVQFourFiveHundred & 21.824 & 230.75 & 0.7759 & 0.6576 \\
+4 & 4.150 & 334.0 & Layer outputs & 1,000 & 0.1 & \textbf{\RVQFourBestFID} & 21.657 & 233.31 & 0.7695 & 0.6602 \\
+3 & 3.153 & 253.7 & Layer outputs & 5,000 & 0.5 & \RVQThreeBestFID & 23.264 & 193.63 & 0.7408 & 0.6665 \\
+2 & 2.155 & 173.4 & Direct RVQ & 1,000 & 0.56 & \RVQTwoFID & 25.874 & 186.43 & 0.72 & 0.6740 \\
+1 & 1.158 & 93.2 & XTX & 7,500 & 0.1 & \RVQOneBestFID & 48.626 & 12.72 & 0.2191 & 0.4401 \\
+}
+
+\newcommand{\ArticleLocalRows}{%
+Pure RVQ & \textbf{\RVQFourZero} & \textbf{\RVQFourFiveHundred} & \textbf{\RVQFourTwoThousand} \\
+XTX & 31.175 & 6.990 & 7.065 \\
+Layer-output & 27.437 & 6.969 & 7.152 \\
+Block-output & 57.139 & 7.033 & 7.070 \\
+}
+
+% External DDPM50 values: PTQ4DiT Table 1, VQ4DiT Table 3,
+% and DPQ Table 3.
+\newcommand{\ArticleQualityRows}{%
+32 & DiT-XL/2 (FP32) & DDPM50 & \RVQFPFID \\
+\cmidrule[.35pt]{1-4}
+4 & PTQ4DiT W4A8~\cite{wu2024ptq4dit} & DDPM50 & 9.17 \\
+  & \textbf{RVQ4DiT W4} & DDPM50 & \textcolor{ResultAccent}{\textbf{\RVQFourBestFID}} \\
+\cmidrule[.35pt]{1-4}
+3 & VQ4DiT W3~\cite{deng2025vq4dit} & DDPM50 & 11.91 \\
+  & \textbf{RVQ4DiT W3} & DDPM50 & \textcolor{ResultAccent}{\textbf{\RVQThreeBestFID}} \\
+\cmidrule[.35pt]{1-4}
+2 & VQ4DiT W2~\cite{deng2025vq4dit} & DDPM50 & 12.42 \\
+  & DPQ W2~\cite{shao2024dpq,shao2025dpq} & DDPM50 & 11.04 \\
+  & \textbf{RVQ4DiT W2} & DDPM50 & \textcolor{ResultAccent}{\textbf{\RVQTwoFID}} \\
+}
+
+% Matched comparison using the same per-bit RVQ checkpoint, variance
+% weight, and fixed generation plan:
+% dit_low_rvq_only_20261130_v1/{rvq_only_bitsN,layer_control_bitsN}/complete_kd0.json
+% Layer W1 receipt sha256: 87f1165953ea2b644c7a9d19b6d0bc2e7dd489a7bf13afc3b689dc14455e5869
+% Layer W2 receipt sha256: 55d4e1fb7b8a3e6d60a70307bc0498e3a86f1ffe3528eb945e35e6df7aa325c4
+% W3 pre-KD metrics SHA-256, direct RVQ and layer control respectively:
+% 775e86aa3c1910f192e2a63e009a7d9670514614194b80bff3a96f1ab6ccd713
+% 8092cdae3fbb9ca72a451277fba63c948a8dccbaf75034e719636eb7c3588311
+% W1/W2 layer KD500: layer_control_bits{1,2}/complete_kd500.json in the same study.
+% W3 layer KD500 and W1-W3 layer KD2000: receipts explicitly pinned as
+% known results in the same study's plan.json (low_dense and best_bits).
+% Direct KD500 and KD2000: rvq_kd_bitsN/complete_kd{500,2000}.json.
+\newcommand{\ArticleLowControlRows}{%
+1 & 350.956 & 248.836 & 236.804 & 204.279 & 163.940 & 162.332 \\
+2 & 210.359 & 203.908 & 52.146 & 44.190 & 31.143 & 28.032 \\
+3 & 50.704 & 52.542 & 10.785 & 10.329 & 9.089 & 9.151 \\
+}

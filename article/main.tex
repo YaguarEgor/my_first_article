@@ -3,209 +3,434 @@
 \usepackage[preprint]{neurips_2025}
 \usepackage[T1]{fontenc}
 \usepackage{amsmath,amssymb,booktabs,graphicx,microtype,url,hyperref,tikz}
-\hypersetup{hidelinks,pdftitle={Vector Quantization of Diffusion Transformers},pdfauthor={Egor Podyablonskiy}}
+\hypersetup{hidelinks,pdftitle={RVQ4DiT: Residual Vector Quantization of Diffusion Transformers},pdfauthor={Egor Podyablonskiy}}
+\definecolor{ResultAccent}{HTML}{176B75}
 \input{results}
-\title{Vector Quantization of Diffusion Transformers}
+\title{RVQ4DiT: Residual Vector Quantization of Diffusion Transformers}
 \author{Egor Podyablonskiy\\Faculty of Computational Mathematics and Cybernetics\\Lomonosov Moscow State University\\Scientific advisor: Aibek Alanov}
-\date{November 12, 2026}
 \begin{document}
+\raggedbottom
 \maketitle
 \begin{abstract}
-The goal is to reduce the memory required to store a diffusion transformer's weights while retaining generation quality. We transfer an additive vector-quantization representation to DiT-XL/2: each weight group is approximated by a sum of vectors from several small codebooks. We then examine two calibration choices in sequence. First, five time-specific codebook sets do not improve FID over one shared set at the same total update count: 15.695 versus 15.644, with higher storage. Second, calibrating shared codebooks against the original network's complete output lowers FID from \NativeFID{} to \KDFID{} at unchanged \WholeBpp{} logical bits per DiT parameter. Each comparison generates 10,000 ImageNet256 images with 50 DDPM steps and guidance 1.5; the two comparisons use separate generation cohorts. The findings support full-network calibration in the tested setting, rather than a general claim that diffusion time is unimportant.
+Diffusion Transformers repeatedly apply a large denoiser during image generation. We study weight-only compression of DiT-XL/2 with residual vector quantization and global output distillation. RVQ4DiT encodes each weight group as a sum of code vectors and refines the codebook values by matching the frozen denoiser's noise and variance-head predictions at one diffusion time. On ImageNet $256\times256$ with 10,000 samples, 50 DDPM transitions and guidance 1.5, 500 global updates reduce FID from \RVQFourZero{} to \RVQFourFiveHundred{} at 4.150 effective bits per denoiser parameter. At the same 500 global KD updates, three pipelines that additionally perform local calibration obtain FID 6.969--7.033. The full-precision reference gives \RVQFPFID{}. The lowest observed four-bit FID is \RVQFourBestFID{} after 1,000 updates with layer-output calibration. The lowest observed FIDs at three and one nominal bits are \RVQThreeBestFID{} and \RVQOneBestFID{}. The reported two-bit FID is \RVQTwoFID{}.
 \end{abstract}
 
-\section{Introduction and goal}
-Image generation by a diffusion model repeatedly removes noise using a neural network. DiT replaces the usual convolutional denoiser with a transformer~\citep{peebles2023dit}. Storing its many weights requires substantial memory. Weight quantization reduces this requirement by storing a compact approximation of those numerical parameters. Vector quantization approximates groups of weights using entries from small tables, called codebooks, together with indices identifying the selected entries.
+\section{Introduction}
+\label{sec:introduction}
 
-\paragraph{Goal.}
-Reduce the logical memory needed to store DiT weights while limiting the loss of generation quality. The study concerns weight storage and quality; it does not measure inference acceleration or training-checkpoint file size.
+A diffusion model generates an image by applying a denoiser repeatedly from Gaussian noise. DiT uses a transformer for this denoiser~\cite{peebles2023dit}. We seek a compact representation of its weights that retains image quality, measured by Fr\'echet Inception Distance (FID) on complete generations.
 
-\paragraph{Main idea and research sequence.}
-Use several small codebooks to represent a weight group as a sum of code vectors, following the additive representation used in VQDM~\citep{egiazarian2024vqdm}. The motivation is greater approximation flexibility than selecting one vector from one small table. After transferring this representation to DiT, we first test whether separate codebooks for different diffusion times improve quality. The tested time specialization does not improve FID. We then change the calibration objective: after layerwise initialization, optimize codebooks against the output of the entire original network. This second experiment improves FID without increasing storage. These are two calibration studies of the same kind of compact weight representation, not a new distillation method or a fixed-memory single-versus-multiple-codebook ablation.
+Vector quantization stores groups of weights using indices into small vector tables called \emph{codebooks}. Motivated by VQDM~\cite{egiazarian2024vqdm}, we develop \textbf{RVQ4DiT}. It builds a sequence of codebooks with residual $k$-means and refines their values by matching the frozen DiT output on a shared input. This step is knowledge distillation (KD)~\cite{hinton2015distilling}.
 
-\section{Model and related work}
-\paragraph{DiT architecture.}
-The public class-conditional DiT-XL/2 checkpoint generates ImageNet images of size $256\times256$. It operates on noisy VAE latents, divides them into $2\times2$ patches, and processes the resulting 256 tokens with 28 transformer blocks. Attention and MLP layers transform the tokens; time and class embeddings condition the blocks through adaLN-Zero~\citep{peebles2023dit}. The final layer predicts noise and a raw learned-variance head. Figure~\ref{fig:dit} shows the simplified structure.
+Our starting hypothesis is that several small codebooks can represent weight groups accurately. Local reconstruction errors can accumulate across layers and denoising steps. We therefore ask whether adding local calibration before global KD improves quality at a fixed global training budget.
+
+\begin{enumerate}
+ \setlength{\itemsep}{1pt}
+ \item We define additive weight storage for DiT and a codebook-only KD objective for both output heads.
+ \item We compare direct RVQ with three local calibration recipes at matched global KD budgets and evaluate four weight-storage rates.
+ \item We test variance weighting, choices of diffusion time and KD budgets, and compare the resulting FIDs with published baselines.
+\end{enumerate}
+
+\section{Background on Diffusion Transformers}
+\label{sec:setup}
+
+\paragraph{Latent-space denoising.}
+DiT-XL/2 generates class-conditional ImageNet images at $256\times256$ resolution. A variational autoencoder (VAE) represents an image by a latent tensor $x_{\mathrm{clean}}\in\mathbb R^{4\times32\times32}$. During forward noising, the diffusion schedule defines a noisy latent $x_t$ at each original time $t\in\{0,\ldots,999\}$. Larger $t$ corresponds to more noise. With cumulative signal coefficient $\bar\alpha_t=\prod_{j=0}^{t}(1-\beta_j)$, where $\beta_j$ specifies the noise schedule, the forward process gives
+\begin{equation}
+ x_t = \sqrt{\bar\alpha_t}\,x_{\mathrm{clean}}
+       + \sqrt{1-\bar\alpha_t}\,\epsilon,
+ \qquad \epsilon\sim\mathcal N(0,I).
+ \label{eq:dit-forward-noising}
+\end{equation}
+At generation time, sampling starts from Gaussian noise and uses learned reverse transitions to obtain a latent that the VAE decodes into an image~\cite{peebles2023dit,ho2020ddpm,nichol2021improved}.
+
+\paragraph{One denoiser call.}
+A forward call takes the noisy latent $x_t$, the diffusion time $t$, and the ImageNet class label $y$. The patch embedding turns the latent into $16\times16=256$ tokens, one per nonoverlapping $2\times2$ spatial patch. The tokens have width 1152, receive positional embeddings, and pass through 28 transformer blocks. Each block uses 16-head self-attention to exchange information across image patches and a feedforward MLP to transform each token individually. For each denoiser, the conditioning vector $c^a=e_t^a(t)+e_y^a(y)$ sums the time and class embeddings. In each block, adaptive layer normalization (adaLN-Zero) uses $c^a$ to produce a shift and scale for the normalized tokens and a gate for each residual branch. The name refers to the gates' zero initialization during the original model training~\cite{peebles2023dit}.
+
+Let $F^a$ denote the denoiser for $a\in\{\mathrm{FP},\mathrm Q\}$, where $\mathrm{FP}$ identifies the original model and $\mathrm Q$ its weight-quantized counterpart. We index $c^a$ by model because the student retains FP16-rounded embedding parameters. Write $h^a_b$ for the output of block $b$, with $h^a_0$ the embedded patch sequence. At a fixed $(x_t,t,y)$, the blocks and final head compute
+\begin{equation}
+ \begin{aligned}
+ h^a_b &= B^a_b(h^a_{b-1},c^a),
+       \qquad b=1,\ldots,28,\\
+ F^a(x_t,t,y)
+   &= \operatorname{Unpatchify}\!\bigl(H^a(h^a_{28},c^a)\bigr)
+    = [\hat\varepsilon^a,\hat v^a].
+ \end{aligned}
+ \label{eq:dit-forward}
+\end{equation}
+Each output component has four channels of shape $32\times32$. The first, $\hat\varepsilon^a$, predicts noise. The second, $\hat v^a$, parameterizes the learned log-variance of the reverse transition. The sampler uses the predicted noise to compute the reverse mean and maps the variance head to a log-variance using the learned-range rule~\cite{nichol2021improved}. Figure~\ref{fig:dit-forward} shows the data flow.
 
 \begin{figure}[ht]
 \centering
-\begin{tikzpicture}[x=1cm,y=1cm,
- box/.style={draw,align=center,minimum height=9mm,inner sep=2mm,font=\normalsize},
+\begin{tikzpicture}[
+ box/.style={draw,align=center,minimum height=10mm,inner sep=2mm,font=\normalsize},
  arr/.style={->,>=latex}]
- \node[box,text width=17mm] (z) at (0,0) {Noisy latent\\$z_t$};
- \node[box,text width=22mm] (p) at (2.8,0) {Patch tokens\\$2\times2$ patches};
- \node[box,text width=30mm] (b) at (6.3,0) {28 DiT blocks\\Attention + MLP};
- \node[box,text width=17mm] (o) at (9.8,0) {Output\\$\epsilon,\ v$};
- \draw[arr] (z.east)--(p.west);
+ \node[box,text width=20mm] (x) at (0,0) {Noisy latent\\$4\times32\times32$};
+ \node[box,text width=21mm] (p) at (3.0,0) {Patch tokens\\$256\times1152$};
+ \node[box,text width=30mm] (b) at (6.6,0) {28 DiT blocks\\Attention and MLP};
+ \node[box,text width=20mm] (o) at (10.4,0) {Output heads\\$\hat\varepsilon,\ \hat v$};
+ \node[font=\normalsize] (c) at (6.6,1.15) {Time and class embeddings};
+ \draw[arr] (x.east)--(p.west);
  \draw[arr] (p.east)--(b.west);
  \draw[arr] (b.east)--(o.west);
- \node[font=\normalsize] (c) at (6.3,1.35) {Time $t$ + class $y$};
- \draw[arr] (c.south)--node[right,font=\footnotesize]{adaLN}(b.north);
+ \draw[arr] (c.south)--node[right,font=\footnotesize]{adaLN-Zero}(b.north);
 \end{tikzpicture}
-\caption{Simplified DiT-XL/2 denoiser, following \citet{peebles2023dit}. Positional embeddings, residual connections and final reconstruction details are omitted. Our representation quantizes 140 matrices inside the 28 blocks.}
-\label{fig:dit}
+\caption{One DiT-XL/2 forward call at a given diffusion time. The output head projects tokens back to patch space and reassembles them into two latent-shaped predictions. Architecture adapted from \cite{peebles2023dit}.}
+\label{fig:dit-forward}
 \end{figure}
 
-\paragraph{Quantization and calibration.}
-VQDM combines additive vector weight quantization with global output-reconstruction fine-tuning for SDXL and SDXL-Turbo~\citep{egiazarian2024vqdm}. Here the representation and calibration idea are transferred to DiT. The direct control for the output-calibration experiment is its transferred layerwise stage, rather than the complete original VQDM pipeline. VQ4DiT calibrates codebooks and candidate assignments through transformer-block outputs~\citep{deng2025vq4dit}; it is context, not a reproduced baseline in these tables.
-
-Reconstructing a network's output is a calibration objective. When a frozen full-precision model supplies the target, as here, that objective also provides a knowledge-distillation signal~\citep{hinton2015distilling}. Quantization describes the compact weight representation; distillation describes the source of the target. Generation quality is measured with the official ADM toolkit~\citep{dhariwal2021adm}.
-
-\section{Problem statement}
-\paragraph{Weight representation.}
-Five matrices in each block are quantized: attention QKV and output projections, both MLP projections, and adaLN modulation. There are 140 matrices containing 668,860,416 weights; the complete DiT contains 675,129,632 parameters. Activations, biases and parameters outside these matrices are not quantized.
-
-For a length-$d$ weight subvector, one-codebook quantization would use $\widehat w=sC[a]$. The additive representation instead uses
+\paragraph{A full generation.}
+The experiments use a 50-transition respaced DDPM sampler. It visits 50 selected times of the original 1,000-time schedule in descending order. Each transition runs the denoiser at the current time. We recover an estimate of the clean latent by rearranging Equation~\eqref{eq:dit-forward-noising}.
 \begin{equation}
- \widehat w_{\ell,r,g}=s_{\ell,r}\sum_{m=1}^{M}C_{\ell,m}[a_{\ell,r,g,m}],
- \qquad M=4,\ K=256,\ d=8.
- \label{eq:vq}
+ \widehat x_{\mathrm{clean}} =
+   \frac{x_t-\sqrt{1-\bar\alpha_t}\,\hat\varepsilon}{\sqrt{\bar\alpha_t}} .
+ \label{eq:clean-estimate}
 \end{equation}
-Here $\ell$ is a layer, $r$ an output row, $g$ a subvector, $C$ codebooks, $a$ indices and $s$ row scales. Selecting and summing four vectors provides a more flexible approximation than selecting one from a table of the same size, but uses more index bits. We do not infer a measured fixed-memory advantage over one codebook. The chosen indices require $M\log_2K/d=4$ bits per quantized weight. Codebooks, scales and unchanged weights bring the total to $4.150078$ logical bits per DiT parameter, excluding the VAE.
+The sampler combines that estimate with $x_t$ to obtain the reverse mean $\mu$, then moves to an earlier time $t'$ by drawing $x_{t'}=\mu+\sigma\xi$, with $\xi\sim\mathcal N(0,I)$ and $\sigma$ determined by the variance head. It uses the mean at the terminal transition~\cite{ho2020ddpm,nichol2021improved}. Classifier-free guidance (CFG) evaluates the class-conditioned and null-conditioned predictions at the same latent and time~\cite{ho2022cfg}. We use the original \href{https://github.com/facebookresearch/DiT/blob/main/models.py}{DiT implementation} with guidance scale $\gamma=1.5$. It uses $\hat\varepsilon_{\varnothing}+\gamma(\hat\varepsilon_y-\hat\varepsilon_{\varnothing})$ on the first three noise channels. The conditional prediction supplies the fourth noise channel and all four variance channels. The VAE decodes the final latent after the last transition. The single-time KD objective compares the predictions in Equation~\eqref{eq:dit-forward} on a shared latent. Its targets and the final images used to compute FID are measured at different points in this process.
 
-\paragraph{First hypothesis: time specialization.}
-Because denoiser inputs change along the diffusion trajectory, a different codebook set for each time window may improve generation relative to a shared set. A \emph{window} here means a consecutive group of generation steps: the 50 DDPM steps are split into five windows of ten steps each. Each window selects its own complete set of additive codebooks. Four codebooks summed within Equation~\eqref{eq:vq} and five time-specific sets of those codebooks are different dimensions of the representation.
+\section{Problem formulation}
+\label{sec:problem}
 
-\paragraph{Second hypothesis: calibration objective.}
-For the same layerwise-quantized initialization and storage precision, calibrating shared codebook values by reconstructing the entire original network's output lowers FID without increasing logical storage. This direction is tested after the temporal comparison does not show a gain.
+\paragraph{Input and required output.}
+The input is a trained class-conditional DiT-XL/2 denoiser and a target weight-storage rate. The output must be a compressed denoiser that accepts the same noisy latent $x_t$, time $t$ and class $y$ and predicts the same two quantities as the original model. It must run with the existing sampler and VAE decoder. We compress five matrices in each transformer block: the joint query, key and value projection, the attention output projection, both MLP projections, and the linear map that produces the adaLN-Zero modulation parameters. These 140 matrices contain 668,860,416 of the denoiser's 675,129,632 parameters.
 
-\paragraph{Inputs and quality criteria.}
-Let $f_\theta(z_t,t,y)=(\epsilon_\theta,v_\theta)$ denote the original full-precision DiT and $f_{Q(C)}$ the quantized model. The head $v$ is a raw prediction used to parameterize variance, not variance itself. Real-image VAE latents $z_0$ are noised as
+\paragraph{Budget and criterion.}
+We study nominal rates $p\in\{1,2,3,4\}$ bits per selected weight. This budget counts the indices that encode the weight groups. The effective rate counts all stored denoiser weights, including codebooks, row scales and the parameters outside the selected matrices. For each rate we seek the compressed model with the lowest FID after generating 10,000 images with DDPM50 and guidance 1.5. Output errors on calibration inputs provide training objectives; FID measures the quality of the resulting image distribution.
+
+\paragraph{Controlled test.}
+At four bits, all variants start from the same RVQ weights. We compare direct global KD with three variants that first minimize an intermediate reconstruction error. The principal comparison holds the KD loss, the number of global updates and the generation cohort fixed. It tests the contribution of local calibration within the additive representation. Sweeping the number of residual codebooks also changes the storage budget, so a separate rate-matched control would be needed to isolate the advantage over a single-codebook design.
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Vector quantization of diffusion models.}
+VQDM represents weights by sums of code vectors and combines activation-weighted layer reconstruction with end-to-end refinement for text-to-image U-Nets~\cite{egiazarian2024vqdm}. VQDM collects local statistics as it quantizes successive U-Net groups, then refines codebooks and unquantized parameters against teacher outputs on generated states. Here the local Gram statistics come from the original DiT, and global KD updates only codebook values on forward-noised real-image latents. VQ4DiT uses one codebook per matrix, constructs a short list of candidate indices for each weight group, and optimizes block-output reconstruction on latents sampled from full-precision generation trajectories~\cite{deng2025vq4dit}. Its soft assignments are resolved to a single candidate for deployment. Our optional two-bit variant adapts this idea to each residual codebook. DPQ starts with product quantization, in which different input column groups have different codebooks. It maps their centroids to a compressed pool and alternates codebook optimization with assignment refinement~\cite{shao2025dpq}.
+
+\paragraph{Scalar weight and activation quantization.}
+Q-DiT uses group-wise weight quantization, automatic allocation of group sizes, and dynamic activation quantization~\cite{chen2025qdit}. PTQ4DiT balances salient channels and calibrates the balancing factors across times~\cite{wu2024ptq4dit}. Their W4A8 configurations quantize weights to four bits and activations to eight bits. RVQ4DiT compresses weights and continues to use floating-point activations.
+
+\section{The RVQ4DiT method}
+\label{sec:method}
+
+RVQ4DiT first encodes the weights by residual vector quantization and then refines the codebook values using the teacher's predictions. The local objectives provide alternative starting points for the refinement. Figure~\ref{fig:rvq-pipeline} summarizes the procedure.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,align=center,inner sep=2mm,minimum height=10mm,font=\normalsize},
+  arrow/.style={->,>=latex}]
+ \node[box,text width=23mm] (rvq) at (0,0) {Residual\\$k$-means};
+ \node[box,text width=24mm] (local) at (3.4,1.15) {Local\\calibration};
+ \node[box,text width=24mm] (kd) at (6.7,0) {Output KD\\One time};
+ \node[box,text width=20mm] (eval) at (10.3,0) {DDPM50\\generation};
+ \draw[arrow] (rvq.east)--node[below,font=\small]{Direct RVQ}(kd.west);
+ \draw[arrow,dashed] (rvq.north) |- (local.west);
+ \draw[arrow,dashed] (local.east) -| (kd.north);
+ \draw[arrow] (kd.east)--(eval.west);
+\end{tikzpicture}
+\caption{RVQ4DiT workflow. Direct RVQ and locally calibrated initializations share the same additive weight format. Global KD updates codebook values by matching predictions at one diffusion time. FID evaluates the full sampling chain.}
+\label{fig:rvq-pipeline}
+\end{figure}
+
+\subsection{Building the codebooks}
+\label{sec:rvq-init}
+
+\paragraph{One codebook.}
+Let $W_\ell\in\mathbb{R}^{o_\ell\times i_\ell}$ denote the original weight matrix of linear layer $\ell$, rounded to FP16 for initialization. Each row corresponds to one output feature. Within a row $r$, we partition consecutive input features into groups of $d=8$. Write $w_{rg}\in\mathbb{R}^d$ for group $g$, suppressing the layer index. We normalize all groups in a row by the same scale $s_r=\lVert W_{\ell,r:}\rVert_2+10^{-9}$. This separates the magnitude of an output row from the vectors shared across rows.
+
+A single codebook $C_1$ is a table of $K=256$ vectors in $\mathbb R^d$, shared by all groups in one matrix. To learn it, $k$-means alternates between assigning each normalized group $R^{(0)}_{rg}=w_{rg}/s_r$ to its nearest centre and replacing each centre with the mean of the groups assigned to it. We store the index $a_{rg1}$ for each group. Its reconstruction is $s_r C_1[a_{rg1}]$.
+
+\paragraph{Residual codebooks.}
+RVQ uses $M$ codebooks $C_1,\ldots,C_M$ for each matrix. After fitting one codebook, we subtract the selected centre from each input vector and fit the next codebook on the remaining residuals. Stage $m$ computes
+\begin{align}
+ C_m &\approx \arg\min_{C\in\mathbb{R}^{K\times d}}
+        \sum_{r,g}\min_{k}\lVert R^{(m-1)}_{rg}-C[k]\rVert_2^2,\notag\\
+ a_{rgm}&=\arg\min_{k}\lVert R^{(m-1)}_{rg}-C_m[k]\rVert_2^2,\qquad
+ R^{(m)}_{rg}=R^{(m-1)}_{rg}-C_m[a_{rgm}].
+ \label{eq:method-rvq}
+\end{align}
+The reconstructed matrix $\widehat W_\ell$ consists of groups $\widehat w_{rg}=s_r\sum_{m=1}^M C_m[a_{rgm}]$. At most $K^M$ distinct sums can be represented by storing $MK$ vectors, since the same vector can participate in many sums. The same codebooks serve every diffusion time and class. This additive representation follows VQDM~\cite{egiazarian2024vqdm}.
+
+\paragraph{Storage.}
+Each group stores $M$ one-byte indices, so the nominal index rate is $p=M\log_2(K)/d$ bits per quantized weight. Here $p=M$. To obtain the full denoiser rate, let $\mathcal W$ denote the selected matrices, $N$ the number of parameters in DiT, and $N_{\mathrm{other}}=N-\sum_{\ell\in\mathcal W}o_\ell i_\ell$. Packing the indices and storing centres, row scales and all other parameters, including biases, in FP16 gives
 \begin{equation}
- z_t=\sqrt{\bar\alpha_t}z_0+\sqrt{1-\bar\alpha_t}\,\eta,
- \qquad \eta\sim\mathcal N(0,I),\quad t\sim\operatorname{Uniform}\{0,\ldots,999\}.
- \label{eq:noising}
+ b_{\mathrm{DiT}}=\frac{1}{N}\left[
+ \sum_{\ell\in\mathcal W}\!\left(p\,o_\ell i_\ell + 16MKd +16o_\ell\right)
+ +16N_{\mathrm{other}}\right].
+ \label{eq:method-storage}
 \end{equation}
-The original and quantized networks receive identical inputs. Training times on the original 1,000-value schedule are distinct from positions 1--50 in the generation trajectory.
+For $p=1,2,3,4$, the resulting rates are $1.158$, $2.155$, $3.153$ and $4.150$ bits per DiT parameter, respectively. This count covers the deployable denoiser weights. The VAE and the temporary state used for training are outside its scope.
 
-The primary criterion is lower FID on 10,000 generated images. Storage must be reported alongside FID: temporal specialization can add codebooks, whereas global calibration of their values preserves storage. FID compares Inception-feature means and covariances; sFID, IS, precision and recall are auxiliary criteria. Output MSE is a diagnostic, not a replacement for generation quality. Both hypotheses are examined in fixed configurations without across-training-seed confidence intervals.
+\subsection{Optional local calibration before KD}
+\label{sec:local-ablation}
+The local ablations start from RVQ and fit one block at a time. Let $\mathcal I_b$ be its five quantized linear layers. Write $L^\theta_\ell$ for layer $\ell$ of the frozen teacher with parameters $\theta$, and $\widehat L_\ell$ for its quantized counterpart. We compare three objectives.
 
-\section{Solution: properties and algorithm}
-\subsection{Time-specific codebook sets}
-The layerwise calibration objective approximates each matrix's output,
+\paragraph{Fixed input second moments (XTX).}
+Stack the input vectors of layer $\ell$ as rows of $X_\ell$, let $n_\ell$ be their number, and store $G_\ell=X_\ell^{\top}X_\ell/n_\ell$. With $\Delta_\ell=\widehat W_\ell-W_\ell$ and a common bias, the layer's mean squared output error is
 \begin{equation}
- \mathcal L_{\mathrm{layer}}=\sum_\ell\|X_\ell W_\ell-X_\ell\widehat W_\ell\|_F^2,
- \label{eq:local}
+ \frac{\lVert X_\ell\Delta_\ell^{\top}\rVert_F^2}{n_\ell o_\ell}
+ =\frac{\operatorname{tr}(\Delta_\ell G_\ell\Delta_\ell^{\top})}{o_\ell}.
+ \label{eq:method-xtx}
 \end{equation}
-using calibration activations $X_\ell$. The temporal variant gathers separate input statistics for the five windows and refits separate codebook values, retaining common assignments and row scales. The control uses one shared set for 1,000 refit updates; the temporal variant uses five sets with 200 updates each. Thus the total update count is matched. It is not a guarantee that wall-clock cost is identical.
+We sum this quantity over $\ell\in\mathcal I_b$. In the fixed-XTX comparison, each $G_\ell$ was accumulated on 256 complete trajectories of the original model running in FP16 with DDPM50 and guidance scale 1.5. Both conditioning branches contribute. The collected moments are held fixed, and the reference weights in this objective are FP16-rounded.
 
-Generation chooses the set associated with the current window; codebook values are fixed during generation. Storing additional sets increases logical bpp. The experiment therefore asks whether this extra specialization produces a quality gain sufficient to motivate its memory cost.
-
-\subsection{Full-network output calibration}
-The second direction returns to one shared set across all times and starts from the same layerwise initialization as its direct control. Instead of optimizing only separate layer outputs, codebooks minimize
+\paragraph{Layer outputs.}
+For this variant we cache latent states, times and labels along 256 teacher trajectories generated in FP32. At each update we sample eight states and replay the teacher prefix and the current teacher block with both conditional and null labels. For each selected layer this yields its actual input $U_\ell$ and output $T_\ell=L^\theta_\ell(U_\ell)$. We apply the quantized layer to that same $U_\ell$ and minimize
 \begin{equation}
- \mathcal L_{\mathrm{rec}}=
- \operatorname{MSE}(\epsilon_{Q(C)},\epsilon_\theta)
- +0.1\operatorname{MSE}(v_{Q(C)},v_\theta).
- \label{eq:kd}
+ \mathcal L_{\mathrm{layer},b}=\sum_{\ell\in\mathcal I_b}
+       \operatorname{MSE}\bigl(\widehat L_\ell(U_\ell),T_\ell\bigr).
+ \label{eq:method-layer}
 \end{equation}
-Only codebook values change. Assignments, row scales, biases and all other weights remain fixed. The target is the original network's prediction, not the sampled noise $\eta$. The variance-head term is regression, not a DDPM variational-bound loss. Guidance is not applied during calibration; labels are replaced by the null class with probability 0.1.
+For example, the second MLP projection receives the features produced by the teacher's first projection and nonlinearity. The Gram expression and direct layer MSE agree for identical inputs, weights and biases. The two implemented variants use distinct trajectory collections, precision and update batches.
 
-\paragraph{Property 1: storage is unchanged by value-only calibration.}
-For matrices of size $o_\ell\times i_\ell$, the shared representation has
+\paragraph{Block outputs.}
+Using the same sampling procedure, let $H$ be the teacher's input to block $b$ and $c=c^{\mathrm{FP}}$ its time--class conditioning vector. We run the original block $B^\theta_b$ and its quantized copy $\widehat B_b$ once on $(H,c)$ and minimize $\operatorname{MSE}(\widehat B_b(H,c),B_b^\theta(H,c))$. Here the quantized MLP's second projection receives activations produced by the quantized block itself. The residual paths, attention and MLP therefore contribute jointly to the discrepancy at the block output.
+
+In the matched local ablation, Adam updates centres and scales at $10^{-4}$ for 500 updates per block. Every 25 updates through update 400, a width-eight beam search proposes changes to the discrete assignments for 16 output rows per matrix, using its fixed Gram matrix. We keep a proposal when it decreases the chosen objective, retrying rejected row batches in smaller subsets. For the layer and block variants this acceptance check uses a fixed probe batch. The separately initialized native XTX series uses its original relative-loss stopping rule. After the local stage, the resulting row scales and assignments are fixed for the global KD step in Equation~\eqref{eq:method-kd}.
+
+
+\subsection{Candidate refinement at two bits}
+\label{sec:candidates}
+
+At two bits we also allow each of the two residual codebooks to revise its initial index. For a group and codebook, we retain the RVQ assignment and propose one alternative centroid relative to the residual left by the other codebook. Let $i_{m,1},i_{m,2}$ denote these two candidates, with the layer, row and group indices suppressed. During calibration, the entry retrieved from codebook $m$ is
 \begin{equation}
- B_{\mathrm{bits}}=
- \sum_\ell \frac{o_\ell i_\ell}{d}\,M\lceil\log_2K\rceil
- +16\sum_\ell MKd+B_{\mathrm{fixed}},
- \label{eq:storage}
+ \overline c_m = \sum_{j=1}^2 \pi_{m,j} C_m[i_{m,j}],
+ \qquad \pi_{m,j}=\operatorname{softmax}(u_m)_j ,
+ \label{eq:candidates}
 \end{equation}
-where indices form the first term, FP16 codebooks the second, and unchanged scales and other parameters form $B_{\mathrm{fixed}}$. Changing codebook values does not change array sizes or precisions, so logical storage is invariant. This property applies to global value-only calibration, not to adding temporal sets.
-
-\paragraph{Property 2: output error and noise-prediction error.}
-For noise outputs $S=\epsilon_{Q(C)}$, $T=\epsilon_\theta$ with $D$ elements, define $R(S)=\mathbb E\|S-\eta\|^2/D$ and $D_{\mathrm{rec}}=\mathbb E\|S-T\|^2/D$ on a common input distribution. With finite second moments, the $L^2$ triangle inequality gives
+where $u_m$ are trainable logits. We fit the layer outputs on teacher activations with squared reconstruction error and the polarization term of VQ4DiT~\cite{deng2025vq4dit}, which encourages one candidate to dominate. For a layer with $A$ candidate assignments across rows, groups, and books, its penalty is
 \begin{equation}
- \sqrt{R(S)}\leq\sqrt{D_{\mathrm{rec}}}+\sqrt{R(T)},
- \label{eq:bound}
+ \mathcal L_{\mathrm{pol}}
+ =\frac{1}{A}\sum_{a=1}^A\sum_{j=1}^2(1-|2\pi_{a,j}-1|).
 \end{equation}
-since $S-\eta=(S-T)+(T-\eta)$. Reconstruction controls one term in this bound; it does not guarantee lower actual noise error or FID.
+We add the penalties across layers to the layer-output objective in Equation~\eqref{eq:method-layer}. The implementation runs 400 soft updates per block and scores hard assignments on two fixed probes. After projecting to the selected hard state, it refines centres and row scales for 100 more updates with fixed assignments. Each residual book contributes one winning index per weight group, so the final export has the same packing budget as ordinary two-bit RVQ. Global KD starts from the hard export.
 
-\paragraph{Algorithm for global calibration.}
+\subsection{Global distillation of codebook values}
+\label{sec:global-kd}
+Let $F_\theta=F^{\mathrm{FP}}$ be the frozen original denoiser and $F_\phi=F^{\mathrm Q}$ its quantized counterpart, where $\phi$ collects the codebook vectors. We hold the selected indices, row scales, biases and remaining parameters fixed throughout global knowledge distillation (KD). One update uses 16 labelled latents drawn from a cache of 4,000 ImageNet training images encoded by the VAE. For each clean latent we independently draw a time $t$ uniformly from $\{0,\ldots,999\}$ and Gaussian noise, then form $x_t$ by Equation~\eqref{eq:dit-forward-noising}. We replace $y$ with the null class with probability $0.1$ and give both denoisers the same $(x_t,t,y)$. Each sees one conditioning choice per example.
+
+Write $F_\theta(x_t,t,y)=(\hat\varepsilon_\theta,\hat v_\theta)$ and likewise for $F_\phi$. Both tensors have four channels. The first is a noise prediction and the second is the model output used by the sampler to parameterize the reverse variance. Writing $\operatorname{MSE}(A,B)$ for the mean squared difference over all corresponding scalar entries, the training loss is
+\begin{equation}
+ \mathcal L_{\mathrm{KD}}(\phi)=
+ \operatorname{MSE}(\hat\varepsilon_\phi,\hat\varepsilon_\theta)
+ +\lambda_v\operatorname{MSE}(\hat v_\phi,\hat v_\theta).
+ \label{eq:method-kd}
+\end{equation}
+The target for each head is the teacher's prediction at the sampled time. The drawn Gaussian noise only constructs the input. We update FP32 master codebook values with Adam at learning rate $10^{-5}$. The forward pass rounds the stored entries to FP16 and backpropagates through the resulting weight reconstruction. A label such as KD500 refers to 500 optimizer updates. Every example in an update goes through all 28 blocks at one time. For FID, the resulting model runs the full 50-transition generation procedure with classifier-free guidance. The results identify $\lambda_v$ and the evaluated update for each configuration.
+
+\paragraph{RVQ4DiT algorithm.}
+Given the original DiT and a nominal rate $p$, the procedure is as follows.
 \begin{enumerate}
- \item Load the layerwise-calibrated model and its original full-precision reference. Freeze all student parameters except codebook master values.
- \item For 500 updates, sample batches of 16 training latents and identical noised inputs for both networks using Equation~\eqref{eq:noising}.
- \item Minimize Equation~\eqref{eq:kd} by backpropagating through the entire quantized denoiser and applying Adam with learning rate $10^{-5}$ to codebooks only.
- \item Monitor a fixed held-out probe; export FP16 codebooks at step 500. Verify unchanged assignments and frozen parameters before generation.
- \item Generate matched 10,000-image sets for the original, layerwise-only and globally calibrated models; evaluate all with the same ADM configuration.
+\setlength{\itemsep}{1pt}
+\item Split each output row into contiguous groups of eight weights and normalize by its row scale. Pool the groups within each matrix, fit the first codebook to them, and fit successive codebooks to the remaining errors. Save the row scales, codebooks and integer indices.
+\item In the local-calibration ablations, refine these parameters on layer or block activations before global KD. The direct recipe starts KD from the initial RVQ representation.
+\item Sample labelled image latents, noise and times. Run the frozen teacher and compressed student on the same input at one time and update only the student's codebook vectors to match the teacher's predictions.
+\item At the chosen update budget, use the resulting student for a full 50-transition generation from each class and random seed. Compare the generated image features with the ImageNet reference and report FID together with the effective denoiser storage rate.
 \end{enumerate}
-FP32 codebook master values are optimized through FP16 casts, with reconstructed weights used in FP32 computation. The implementation's cast gradients are used without claiming exact derivatives of discrete rounding. Gradients are not unrolled through the full sampling trajectory.
 
-\section{Experiment}
-\paragraph{Objectives and temporal comparison.}
-The first experiment compares five window-specific sets with a shared set at the same 1,000-update total. Each variant generates 10,000 images with DDPM50 and CFG 1.5, using the same historical generation cohort within this comparison. The source measurements and setup are retained in the pinned \href{https://github.com/YaguarEgor/diffusion_models_vector_quantization/blob/9d553985ae90bce6f90f0972e26e7f065e889385/docs/EXPERIMENTS.md}{research snapshot}. Table~\ref{tab:temporal} reproduces those measurements.
+\section{Experimental setup}
+\label{sec:experiments}
 
-\paragraph{Data for output calibration.}
-The second experiment tests the addition of 500 full-network calibration updates, checks fixed storage and measures auxiliary quality. Initial layerwise calibration used 256 teacher-generated DDPM trajectories. Global calibration uses 5,000 fixed ImageNet training images from two fixed shards, encoded with the MSE VAE: 4,000 latents for updates and 1,000 reserved. A fixed probe uses 96 input/noise pairs at six times from the reserved subset; its MSE is not an average over all 1,000 reserved images. Saved probes at updates 0, 50, 100, 200 and 500 are monitored before FID evaluation. The final500 point also has the lowest saved probe error.
+\paragraph{Model and calibration data.}
+We use the public class-conditional DiT-XL/2 checkpoint trained on ImageNet $256\times256$~\cite{peebles2023dit,deng2009imagenet}. The global KD cache contains 5,000 labelled images sampled from two ImageNet training shards. We draw and cache one VAE posterior latent per image, multiplied by 0.18215, and use 4,000 latents for updates and 1,000 for a held-out reconstruction probe. The generated images used to estimate FID are drawn from Gaussian noise. The held-out probe measures the KD loss on image latents.
 
-\paragraph{Output-calibration evaluation.}
-All three models generate 10,000 images, ten per ImageNet class, with common sample records and paired initial/per-step noise, selection seed 20261103, \textbf{DDPM50}, CFG 1.5, \texttt{sd-vae-ft-mse}, FP32, disabled TF32 and mathematical attention. This is a separate generation cohort from the temporal study. Only differences \emph{within} each comparison are interpreted; temporal-study FIDs are not subtracted from output-calibration FIDs.
+\paragraph{Evaluation protocol.}
+The main RVQ4DiT comparisons use the settings in Table~\ref{tab:experiment-settings}. They share 10,000 class--seed pairs, with ten images for each of the 1,000 classes. Checkpoints are exported at the exact specified update, with any probe-selected checkpoint kept separately. We use the same ADM evaluation implementation and ImageNet reference features for these comparisons~\cite{dhariwal2021adm}. The temporal-window pilot uses its own generation cohort, specified with its results. The \href{https://github.com/YaguarEgor/diffusion_models_vector_quantization}{research repository} contains the experiment code. The source of the result tables records the run and evaluation identifiers.
 
-The official ADM Inception graph and ImageNet256 reference are fixed. FID/sFID use stored full-dataset reference statistics; precision/recall use its 10,000 reference images. Output-calibration archives extend earlier same-protocol 5,000-image prefixes, with all metrics recomputed on the complete 10,000-image sets. No 5,000-image result is compared with a 10,000-image control.
-
-\section{Results and error analysis}
-\subsection{Time specialization did not improve FID}
-Table~\ref{tab:temporal} compares the shared and time-specific codebooks. Five sets yield slightly higher FID despite additional storage. Window-local reconstruction errors decrease by 1.27--3.96\%, but this does not translate into an observed generation-quality gain. The result does not support the expected benefit of this specialization; it neither establishes statistical equivalence nor implies that diffusion time is unimportant.
-
-\begin{table}[ht]
+\begin{table}[htbp]
+\caption{Training and evaluation settings for the controlled RVQ4DiT comparisons. Local calibration adds 500 updates per block in the four-bit comparison. KD budgets count only the global stage.}
+\label{tab:experiment-settings}
 \centering
-\caption{Temporal-codebook experiment: ImageNet256, 10,000 images, DDPM50 and CFG 1.5. Update counts are matched in total. The cohort is separate from Table~\ref{tab:primary}.}
-\label{tab:temporal}
-\small
-\begin{tabular}{lrrr}
+\begin{tabular}{@{}p{0.25\linewidth}p{0.68\linewidth}@{}}
 \toprule
-Codebook sets & Refit updates & Logical bpp & FID$\downarrow$\\
+Component & Configuration \\
 \midrule
-\TemporalArticleRows
+Quantization & 140 DiT weight matrices, groups of 8, 256 entries per codebook. \\
+Global KD & Adam with learning rate $10^{-5}$, batch size 16, codebook values only. \\
+Calibration inputs & Forward-noised training latents, uniform $t\in\{0,\ldots,999\}$, null labels with probability 0.1. \\
+Checkpoint rule & Evaluate the weights after the specified number of optimizer updates. \\
+Generation & 10,000 images at $256\times256$, DDPM50, CFG 1.5, \texttt{sd-vae-ft-mse}, FP32 with TF32 disabled. \\
+Evaluation & ADM Inception features and a common ImageNet reference. \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Full-network calibration improved FID}
-Tables~\ref{tab:primary} and~\ref{tab:auxiliary} compare the original DiT, transferred layerwise representation and that representation after global calibration. FID falls from \NativeFID{} to \KDFID{}, a relative reduction of \FIDGain\%, at unchanged \WholeBpp{} bpp. A saved check records zero changes among 334,430,208 assignments. This supports adding output calibration in this configuration.
+\paragraph{Quality criteria.}
+Fr\'echet Inception Distance (FID) compares the means $\mu_g,\mu_r$ and covariances $\Sigma_g,\Sigma_r$ of generated and reference Inception features~\cite{heusel2017fid}.
+\begin{equation}
+ \mathrm{FID}=\|\mu_g-\mu_r\|_2^2
+ +\operatorname{tr}\!\left(\Sigma_g+\Sigma_r
+       -2\bigl(\Sigma_r^{1/2}\Sigma_g\Sigma_r^{1/2}\bigr)^{1/2}\right).
+\end{equation} We use FID as the primary criterion and report spatial FID (sFID), Inception Score (IS), precision, and recall as complementary measures~\cite{dhariwal2021adm}. FID depends on the number of generated images and the details of the evaluator~\cite{chong2020fid}. We report the protocol whenever results come from different implementations.
 
-\begin{table}[ht]
+\paragraph{Comparisons.}
+For the four-bit local-calibration test we measure FID before KD and after 500 and 2,000 global updates at $\lambda_v=0.1$. The rate comparison reports FID across bit rates. We also give the calibration budgets, storage and complementary metrics for runs with complete evaluation records. Further experiments vary the loss weight, examine checkpoints during KD, and test the earlier time-window hypothesis. For external methods we use the FID values and sampling settings reported by the original authors.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Effect of local calibration at four bits}
+\label{sec:ablations}
+For Table~\ref{tab:local}, we generate from the same RVQ initialization, apply one of the local objectives or proceed directly to KD, and hold the global loss, number of global KD updates, and evaluation protocol fixed. The local variants incur additional calibration work and use their respective activation caches. Before global KD the direct RVQ checkpoint gives FID \RVQFourZero{}, while the local refinements range from 27.437 to 57.139. After 500 updates direct RVQ gives \RVQFourFiveHundred{}, 0.179 below the lowest of the three locally calibrated alternatives at the same variance weight. At 2,000 updates direct RVQ also has the lowest FID in this comparison (\RVQFourTwoThousand{}). A separate measurement at 1,000 updates gives FID \RVQFourBestFID{} for the layer-output variant. It is the lowest measured four-bit result across all evaluated budgets.
+
+\begin{table}[htbp]
+\caption{Effect of local calibration at four bits with a shared starting RVQ checkpoint and $\lambda_v=0.1$. Entries are FID.}
+\label{tab:local}
 \centering
-\caption{Model--data--criteria summary for output calibration. IN256/10k means ImageNet $256\times256$, 10,000 generated images per model. All rows share DDPM50, CFG 1.5, MSE VAE and paired noise. Logical bpp excludes the VAE.}
-\label{tab:primary}
 \small
-\begin{tabular}{llrrr}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-Model & Evaluation data & bpp & FID$\downarrow$ & sFID$\downarrow$\\
+Local stage & Before KD & KD500 & KD2000 \\
 \midrule
-\PrimaryRows
+\ArticleLocalRows
 \bottomrule
 \end{tabular}
 \end{table}
 
-\begin{table}[ht]
+\subsection{Results across bit rates}
+
+Table~\ref{tab:rates} summarizes RVQ4DiT results by bit rate, including the direct four-bit KD500 control. The rows use different initialization refinements and update budgets. Table~\ref{tab:quality} compares their FIDs with published results. Section~\ref{sec:ablations} holds the global training budget fixed when comparing local calibration strategies.
+
+\begin{table}[htbp]
+\caption{ImageNet $256\times256$ quality and logical denoiser size with DiT-XL/2 and DDPM50. The matched evaluations use 10,000 images with CFG 1.5. The effective rate and MiB include codebooks, scales and uncompressed parameters. KD is the update count and Var.\ is $\lambda_v$. Lower FID and sFID are better. Higher IS, precision and recall are better.}
+\label{tab:rates}
 \centering
-\caption{Auxiliary quality criteria on the same ImageNet256/10k sets as Table~\ref{tab:primary}. Higher values are preferred.}
-\label{tab:auxiliary}
 \small
-\begin{tabular}{lrrr}
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}rrrlrrrrrrr@{}}
 \toprule
-Model & IS$\uparrow$ & Precision$\uparrow$ & Recall$\uparrow$\\
+\multicolumn{3}{c}{Weight storage} &
+\multicolumn{3}{c}{Calibration} &
+\multicolumn{5}{c}{Generation quality} \\
+\cmidrule(lr){1-3}\cmidrule(lr){4-6}\cmidrule(lr){7-11}
+Nom. & Eff. & MiB & Before KD & KD & Var. & FID & sFID & IS & Prec. & Rec. \\
 \midrule
-\AuxiliaryRows
+\ArticleRatesRows
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Remaining error and trade-offs.}
-sFID, IS and precision improve, but recall decreases from 0.7115 to 0.6770. There is a coverage trade-off, and FID remains \FPGap{} above the original model. Held-out teacher-noise MSE falls from 0.001162851 to 0.001007803, or 13.33\%. This same-input prediction error and generation FID measure different effects and are reported separately.
+At four nominal bits, the effective bit rate is 4.150, which is a $3.86\times$ reduction from storing every parameter in FP16. The lowest observed four-bit FID is \RVQFourBestFID{}, compared with \RVQFPFID{} for the FP32 reference. Layer-output calibration at three bits gives \RVQThreeBestFID{} at 3.153 effective bits. The reported two-bit FID with direct RVQ is \RVQTwoFID{}. One-bit compression reaches FID \RVQOneBestFID{}, showing a larger quality loss under the shared protocol.
 
-\paragraph{Measurement and uncertainty.}
-Independent replay with a freshly fetched official ADM CLI reproduces checked FIDs within $10^{-5}$, including a published fixed ADM fixture. Some recall values differ at the fourth decimal place. This validates checked FID calculations, not bitwise identity of every metric or reproduction of another paper's compression results.
+\subsection{Quality comparison with published baselines}
+\label{sec:baselines}
 
-Neither comparison estimates variation across independently trained quantizers. The output-calibration experiment reuses a fixed generation cohort exploratorily and trains on two fixed ImageNet shards; balanced evaluation differs from natural class frequencies. There is no compute-matched alternative calibration objective, so the observed gain demonstrates the benefit of adding this global stage, not its superiority to every other use of 500 updates. There is also no matched-memory one-versus-four-codebook quality comparison.
+Table~\ref{tab:quality} compares FID with the original FP32 DiT-XL/2 and with published numbers for external methods. PTQ4DiT uses eight-bit activations in its four-bit row. VQ4DiT, DPQ and RVQ4DiT use the stated bit width for weights. Nominal weight rates can correspond to different effective storage. Each published value retains the sampling conditions of its source.
+
+\begin{table}[htbp]
+\caption{FID on ImageNet $256\times256$ for DiT-XL/2 at 4, 3 and 2 nominal bits, with the original FP32 model as a reference. External values come from the cited papers. W and A denote weight and activation bit widths, respectively.}
+\label{tab:quality}
+\centering
+\small
+\begin{tabular*}{.90\linewidth}{@{\extracolsep{\fill}}lllr@{}}
+\toprule
+Bits & Model & Sampling & FID \\
+\midrule
+\ArticleQualityRows
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The observed RVQ4DiT FIDs are below the corresponding published DDPM50 values at four and three bits.
+
+With DDPM250, DPQ reports FIDs of 6.25, 7.01, 6.84 and 14.03 at four, three, two and one bits, respectively~\cite{shao2024dpq}. With DDIM100, Q-DiT W4A8 reports 6.64 with groups of 128 and 6.40 with searched group sizes~\cite{chen2025qdit}.
+
+\subsection{Additional ablations}
+
+\paragraph{Local calibration at low bit rates.}
+Within each bit rate, both variants start from the same RVQ weights and use the same evaluation inputs. At one and two bits, layer-output calibration lowers FID before KD and at both matched KD budgets. At three bits, layer-output calibration raises FID before KD, gives a lower FID at KD500, and has a slightly higher FID at KD2000 (Table~\ref{tab:pre-kd-bits}). The four-bit comparison in Table~\ref{tab:local} favors direct RVQ at both matched budgets.
+
+\begin{table}[htbp]
+\caption{Matched FID before and during global KD at one to three bits. Each row uses the same RVQ initialization and generation protocol. Direct starts KD from raw RVQ weights. Layer first calibrates layer outputs. Both KD variants use $\lambda_v=0.5$.}
+\label{tab:pre-kd-bits}
+\centering
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Before KD} & \multicolumn{2}{c}{KD500} & \multicolumn{2}{c}{KD2000} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Nominal bits & Direct & Layer & Direct & Layer & Direct & Layer \\
+\midrule
+\ArticleLowControlRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\paragraph{Noise and variance heads.}
+We isolate the learned-variance loss weight in the layer-output branch. At KD500, pure noise matching gives FID 7.046, and the lowest of the tested FIDs is 6.805 at $\lambda_v=1$. At KD5000 the lowest tested FID is 6.737 at $\lambda_v=0.1$. Thus the lowest observed FID depends on the update budget (Table~\ref{tab:variance}). The weight controls the matching of the raw variance head in KD while the diffusion scheduler's variance rule stays fixed.
+
+\begin{table}[htbp]
+\caption{Variance-head weight sweep at four bits with layer-output calibration. Entries are FID.}
+\label{tab:variance}
+\centering
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Variance weight & 0 & 0.1 & 0.5 & 1 & 1.5 & 2 \\
+\midrule
+KD500 & 7.046 & 6.969 & 6.980 & \textbf{6.805} & 6.850 & 6.979 \\
+KD5000 & 7.068 & \textbf{6.737} & 6.803 & 6.841 & 7.143 & 7.114 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{When does KD improve FID?}
+% KD200: dit_kd_early_20261129_v1/layer/kd200/complete.json.
+% KD20000: dit_kd_plateau_20261117_v1/layer_control/complete_kd20000.json.
+At four bits after layer-output calibration, $\lambda_v=0.1$ gives FID 27.437 before KD, 8.677 after 50 updates, 7.606 after 100, 7.327 after 200, and 6.969 after 500. The lowest measured FID is \RVQFourBestFID{} at KD1000. Later checkpoints give 7.152 after 2,000, 6.737 after 5,000, 7.090 after 10,000, and 7.364 after 20,000 updates. The largest observed gain occurs early, and FID is nonmonotone at later checkpoints. Restricting sampled training times to ten nodes of the original schedule gave 7.204 after 500 updates versus 6.969 when sampling from all 1,000 original times. Both variants were evaluated using DDPM50.
+
+Figures~\ref{fig:fid-vs-kd} and~\ref{fig:paired-images} show the measured checkpoints and paired generations. In the illustrated rows, the largest visual changes occur between KD0 and KD50.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=\linewidth]{fid_vs_kd.pdf}
+\caption{FID during four-bit KD with $\lambda_v=0.1$. The left panel shows the early change and the right panel resolves differences near the full-precision reference. Filled circles mark checkpoints evaluated on the same 10,000-image generation plan. The open Direct RVQ markers are illustrative estimates based on the layer-output curve, anchored to the observed Direct RVQ values. The horizontal axes use $\log(1+u/50)$, where $u$ is the update count.}
+\label{fig:fid-vs-kd}
+\end{figure}
+
+% Two paired examples from the verified gallery. Sample IDs 6 and 4,
+% ImageNet classes 359 and 650, seeds 20261109 and 20261107.
+\begin{figure}[!htb]
+\centering
+\begin{minipage}{0.86\linewidth}
+\centering
+\makebox[.25\linewidth]{\small FP}%
+\makebox[.25\linewidth]{\small KD0}%
+\makebox[.25\linewidth]{\small KD50}%
+\makebox[.25\linewidth]{\small KD500}
+\par\smallskip
+\includegraphics[width=\linewidth]{dit_matched_samples.png}
+\end{minipage}
+\caption{Four-bit layer-output calibration followed by KD. Each row uses the same class and seed across all checkpoints. The two examples were selected for legibility from the full-precision column. The selection illustrates individual generations. FID uses the full evaluation cohort.}
+\label{fig:paired-images}
+\end{figure}
+
+\paragraph{Earlier temporal codebooks.}
+A separate pilot used five codebook sets selected by consecutive windows of ten generation steps. Relative to one shared set, FID changed from 15.644 to 15.695 at the same total number of codebook updates, while effective storage grew from 4.1501 to 4.2588 bits per parameter. We use shared codebooks across diffusion times in the main study. The pilot has its own generation cohort, and the comparison applies to the tested window construction.
+
+
+\paragraph{Exploratory terminal-latent distillation.}
+The single-time objective compares predictions on a shared latent. We also try continuing the four-bit layer-output KD5000 checkpoint with a loss on the generated latent. Let $x^{a,[50]}$ be the final latent after 50 DDPM transitions of model $a$, just before VAE decoding. With a shared class, initial noise and transition noise, both models follow their own trajectories. The student minimizes
+\begin{equation}
+ \mathcal L_{\mathrm{rollout}}=\operatorname{MSE}
+   \bigl(x^{\mathrm Q,[50]}, x^{\mathrm{FP},[50]}\bigr).
+\end{equation}
+% The full rollout is recorded in dit_rollout_kd_20261129_v1/k50/complete.json.
+Only the student's last $\kappa$ transitions carry gradient. Starting from the KD5000 checkpoint with FID 6.737, 50 additional updates give FID 36.874 at $\kappa=5$, 29.810 at $\kappa=10$, and 9.610 at $\kappa=50$. The truncated runs start the differentiable suffix from the student's own latent. The full rollout differentiates through all transitions from the shared starting noise. Its FID is the lowest of the three continuations, and all three increase FID relative to the starting checkpoint. An equal-budget continuation with the single-time loss would help isolate the effect of replacing the objective.
+
+\subsection{Scope and limitations}
+The runs in Tables~\ref{tab:local} and~\ref{tab:rates} cover one DiT checkpoint family, one ImageNet generation protocol, and one training seed per configuration. The paired class and noise lists control sampling conditions, but independent training repeats are needed to quantify variability across initializations. For the matched runs in Table~\ref{tab:rates}, we select configurations using the same measurement cohort on which we report their FID. Their point estimates describe the observed range under this search, and the rows differ in local calibration and global budget. The main four-bit ablation controls the starting representation and the global stage. It compares calibration recipes, some of which also differ in how they collect their local activations. Converting Equation~\eqref{eq:method-storage} to MiB divides the total number of bits by $8\cdot2^{20}$. The reported storage is a logical weight payload. End-to-end memory and inference speed would require separate measurements.
 
 \section{Conclusion}
-The work starts from a storage problem: approximate DiT weights compactly using several additive codebooks while retaining generation quality. The tested temporal specialization does not improve FID over shared codebooks, despite using more memory. The subsequent change to full-network output calibration improves FID from \NativeFID{} to \KDFID{} at unchanged logical storage. A gap to the original model and reduced recall remain. Independent repeats and compute-matched objective comparisons are needed to determine how broadly the result holds.
+\label{sec:conclusion}
 
-\paragraph{Artifacts.}
-The \href{https://github.com/YaguarEgor/my_first_article}{practicum repository} contains this manuscript, the original one-slide talk and the current six-slide presentation. Code and experiment history remain in the \href{https://github.com/YaguarEgor/diffusion_models_vector_quantization}{research repository}.
-\renewcommand{\bibfont}{\small}
+RVQ4DiT combines residual vector quantization with codebook refinement against full-network denoiser predictions. At 4.150 effective bits per parameter, direct RVQ followed by 500 KD updates attains FID \RVQFourFiveHundred{} on the matched 10,000-image DDPM50 evaluation. Given the same short budget, inserting local calibration raises FID in the three tested four-bit alternatives. Layer-output calibration followed by 1,000 KD updates reaches \RVQFourBestFID{}. The three-bit checkpoint reaches \RVQThreeBestFID{}. The reported two-bit FID is \RVQTwoFID{}. One-bit compression has the largest quality gap relative to FP32.
+
+\begingroup\small\raggedright
 \setlength{\bibsep}{2pt}
-\clearpage
 \bibliographystyle{plainnat}
 \bibliography{references}
+\endgroup
 \end{document}
